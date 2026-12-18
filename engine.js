@@ -146,6 +146,20 @@ function buildModel(net, target, opts = {}) {
   const zs = new Float64Array(N), zc = new Float64Array(N);
   for (let i = 0; i < NE; i++) { zs[M.Eu[i]] += M.Ez0[i]; zc[M.Eu[i]]++; zs[M.Ev[i]] += M.Ez0[i] + M.Eend[i]; zc[M.Ev[i]]++; }
   M.Z = Float64Array.from(zs, (s, i) => s / zc[i]);
+  // route shape: loop or one-way, optional fixed start / finish (snapped to the nearest junction)
+  const ro = opts.route || {};
+  M.loop = ro.mode !== "oneway";
+  const nearest = ll => { if (!ll) return [-1, 0]; let b = -1, bd = Infinity; for (let n = 0; n < N; n++) { const d = haversine(ll[0], ll[1], M.lonlat[n][0], M.lonlat[n][1]); if (d < bd) { bd = d; b = n; } } return [b, bd]; };
+  [M.startNode, M.startSnap] = nearest(ro.start);
+  [M.finishNode, M.finishSnap] = M.loop ? [-1, 0] : nearest(ro.finish);
+  if (!M.loop && M.startNode >= 0 && M.startNode === M.finishNode) { M.loop = true; M.finishNode = -1; }
+  // move mix: 0 guided, 1 random detour, 2 shortcut, 3 rotate start, 4 reverse, 5 sub-loop reverse, 6 two-waypoint, 7 move finish, 8 move start
+  const MP = S.MOVE_PROBABILITIES.slice(0, 7).concat([0.12, 0.12]);
+  if (!M.loop || M.startNode >= 0) MP[3] = 0;
+  if (!M.loop && (M.startNode >= 0 || M.finishNode >= 0)) MP[4] = 0;
+  if (M.loop || M.finishNode >= 0) MP[7] = 0;
+  if (M.loop || M.startNode >= 0) MP[8] = 0;
+  M.moveP = MP;
   // 2. target arrays (scoring)
   const ts = Float64Array.from(target.ts), T = Float64Array.from(target.T), NT = ts.length;
   M.ts = ts; M.T = T; M.NT = NT; M.Dt = target.total;
@@ -161,6 +175,8 @@ function buildModel(net, target, opts = {}) {
   }
   M.Wsum = M.W.reduce((a, b) => a + b, 0);
   M.tail = new Float64Array(NT + 1); for (let i = NT - 1; i >= 0; i--) M.tail[i] = M.tail[i + 1] + M.W[i] * T[i] * T[i];
+  M.tailB = new Float64Array(NT + 1); M.tailC = new Float64Array(NT + 1);
+  for (let i = NT - 1; i >= 0; i--) { M.tailB[i] = M.tailB[i + 1] + M.W[i] * T[i]; M.tailC[i] = M.tailC[i + 1] + M.W[i]; }
   const gs = []; for (let i = 0; i * S.GRADE_STEP_M < M.Dt; i++) gs.push(i * S.GRADE_STEP_M); gs.push(M.Dt);
   M.GS = Float64Array.from(gs); M.GT = Float64Array.from(gs, s => interp(s, ts, T)); M.NG = gs.length;
   const range = d => { let lo = -1, hi = -1; for (let i = 0; i < NT; i++) if (Math.abs(ts[i] - d) <= win) { if (lo < 0) lo = i; hi = i; } return [lo, hi]; };
@@ -201,14 +217,15 @@ function prepareSearch(M) {
   const lbs = []; for (let i = 1; i * S.LOOKAHEAD_STEP_M < M.Dt; i++) lbs.push(i * S.LOOKAHEAD_STEP_M);
   M.lbs = Float64Array.from(lbs); M.lbT = Float64Array.from(lbs, s => interp(s, M.ts, M.T)); M.lbW = Float64Array.from(lbs, s => interp(s, M.ts, M.W));
 }
-function lowerBound(M, start, zStart, node, d) {
+function lowerBound(M, endNode, zStart, node, d) {
   const S = M.S, lbs = M.lbs; let j0 = 0, hi0 = lbs.length;
   while (j0 < hi0) { const m = (j0 + hi0) >> 1; if (lbs[m] <= d) j0 = m + 1; else hi0 = m; }
   if (j0 >= lbs.length) return 0;
-  const K1 = M.K - 1, on = node * M.K, os = start * M.K; let sum = 0;
+  const K1 = M.K - 1, on = node * M.K, os = endNode * M.K; let sum = 0;
   for (let j = j0; j < lbs.length; j++) {
     const s = lbs[j], kx = Math.min(Math.ceil((s - d) / S.REACH_STEP_M), K1), ky = Math.min(Math.ceil(Math.max(M.Dt - s, 0) / S.REACH_STEP_M), K1);
-    let hi = Math.min(M.rmax[on + kx], M.rmax[os + ky]), lo = Math.max(M.rmin[on + kx], M.rmin[os + ky]);
+    let hi = M.rmax[on + kx], lo = M.rmin[on + kx];
+    if (endNode >= 0) { hi = Math.min(hi, M.rmax[os + ky]); lo = Math.max(lo, M.rmin[os + ky]); }
     if (lo > hi) { const t = lo; lo = hi; hi = t; }
     const want = zStart + M.lbT[j]; const err = Math.max(want - hi, 0) + Math.max(lo - want, 0);
     sum += M.lbW[j] * err * err;
@@ -218,7 +235,8 @@ function lowerBound(M, start, zStart, node, d) {
 // start junctions ranked by best possible error, spaced apart by trail
 function rankStarts(M) {
   prepareSearch(M);
-  const b = Array.from({ length: M.N }, (_, n) => [lowerBound(M, n, M.Z[n], n, 0) + ((n * 2654435761) % 1000) * 1e-9, n]);
+  if (M.startNode >= 0) return [M.startNode];
+  const b = Array.from({ length: M.N }, (_, n) => [lowerBound(M, M.loop ? n : M.finishNode, M.Z[n], n, 0) + ((n * 2654435761) % 1000) * 1e-9, n]);
   b.sort((x, y) => x[0] - y[0]);
   const starts = [], skipped = [];
   for (const [, n] of b) { if (starts.every(s => M.D[n * M.N + s] >= M.S.START_MIN_SPACING_M)) starts.push(n); else skipped.push(n); }
@@ -305,11 +323,15 @@ function pathTo(M, pred, src, tgt, out, off) {  // writes edges into out[off..],
   for (let i = 0; i < n >> 1; i++) { const t = out[off + i]; out[off + i] = out[off + n - 1 - i]; out[off + n - 1 - i] = t; }
   return n;
 }
-function closed(M, r, m) {
-  if (m <= 0 || M.Ev[r[m - 1]] !== M.Eu[r[0]]) return false;
+function valid(M, r, m) {  // connected, and matches the route shape (loop / fixed start / fixed finish)
+  if (m <= 0) return false;
   for (let i = 0; i < m - 1; i++) if (M.Ev[r[i]] !== M.Eu[r[i + 1]]) return false;
+  if (M.loop && M.Ev[r[m - 1]] !== M.Eu[r[0]]) return false;
+  if (M.startNode >= 0 && M.Eu[r[0]] !== M.startNode) return false;
+  if (M.finishNode >= 0 && M.Ev[r[m - 1]] !== M.finishNode) return false;
   return true;
 }
+const closed = valid;
 
 // ---------------------------------------------------------------- moves
 const MAXR = 8192;
@@ -334,9 +356,51 @@ function pickWaypoint(M, a, dA, dB, lo, hi, desired, guided, cdi, used, rest, zs
   let u = rand() * ws; for (let k = 0; k < nc; k++) { u -= M.wbuf[k]; if (u <= 0) return M.cbuf[k]; }
   return M.cbuf[nc - 1];
 }
+// one-way routes with a free finish (head=false) or free start (head=true): cut the route and grow a new end toward
+// a junction whose elevation suits the race at that distance
+function proposeEnd(M, r, m, head, out, rand) {
+  const S = M.S, cd = M.cd; cd[0] = 0; for (let i = 0; i < m; i++) cd[i + 1] = cd[i] + M.Edist[r[i]];
+  const total = cd[m], SM = S.REROUTE_MAX_SEGMENT_M; let cut, a, keep;
+  if (!head) { let j0 = m; while (j0 > 0 && total - cd[j0 - 1] <= SM) j0--; cut = j0 + Math.floor(rand() * (m - j0 + 1)); a = cut > 0 ? M.Ev[r[cut - 1]] : M.Eu[r[0]]; keep = cd[cut]; }
+  else { let i1 = 0; while (i1 < m && cd[i1 + 1] <= SM) i1++; cut = Math.floor(rand() * (i1 + 1)); a = cut < m ? M.Eu[r[cut]] : M.Ev[r[m - 1]]; keep = total - cd[cut]; }
+  return growEnd(M, r, m, head, cut, a, keep, total - keep, out, rand, -1);
+}
+// build route with a new end from junction a (tail: keep r[0..cut); head: keep r[cut..m)). w >= 0 forces the new end.
+function growEnd(M, r, m, head, cut, a, keep, oldLen, out, rand, wForced, noDijkstra) {
+  const S = M.S, lo = Math.max(M.minT - keep, 0), hi = M.maxT - keep; if (hi <= 0) return -1;
+  if (!noDijkstra) {
+    const bl = M.blocked; bl.fill(0);
+    if (!head) for (let k = 0; k < cut; k++) bl[M.Ep[r[k]]] = 1; else for (let k = cut; k < m; k++) bl[M.Ep[r[k]]] = 1;
+    dijkstra(M, a, hi, M.dA, M.pA, bl);
+  }
+  let w = wForced;
+  if (w < 0) {
+    let desired = Math.max(oldLen, 200) * (S.DETOUR_LENGTH_RANGE[0] + (S.DETOUR_LENGTH_RANGE[1] - S.DETOUR_LENGTH_RANGE[0]) * rand());
+    desired = Math.min(Math.max(desired, lo), hi);
+    const zs0 = M.Z[M.Eu[r[0]]]; let nc = 0, ws = 0;
+    for (let v = 0; v < M.N; v++) {
+      const d = M.dA[v]; if (!(d <= hi && d >= lo) || v === a) continue;
+      const z = (d - desired) / (0.25 * desired + 200), nt = keep + d; let wt = Math.exp(-0.5 * z * z), want;
+      if (!head) { const pos = keep + d; want = zs0 + interp(M.stretch ? pos * M.Dt / nt : pos, M.ts, M.T); }
+      else { const pos = d; want = M.Z[a] - interp(M.stretch ? pos * M.Dt / nt : pos, M.ts, M.T); }
+      const q = (M.Z[v] - want) / S.GUIDED_VIA_SIGMA_M; wt = wt * Math.exp(-0.5 * q * q) + 1e-12;
+      M.cbuf[nc] = v; M.wbuf[nc] = wt; nc++; ws += wt;
+    }
+    if (!nc) return -1;
+    let u = rand() * ws; w = M.cbuf[nc - 1]; for (let k = 0; k < nc; k++) { u -= M.wbuf[k]; if (u <= 0) { w = M.cbuf[k]; break; } }
+  } else { const d = M.dA[w]; if (!(d <= hi && d >= lo) || w === a) return -1; }
+  const n1 = pathTo(M, M.pA, a, w, M.seg1, 0); if (n1 < 0) return -1;
+  let q = 0;
+  if (!head) { if (cut + n1 >= MAXR) return -1; for (let k = 0; k < cut; k++) out[q++] = r[k]; for (let k = 0; k < n1; k++) out[q++] = M.seg1[k]; }
+  else { if (n1 + m - cut >= MAXR) return -1; for (let k = n1 - 1; k >= 0; k--) { const e = M.Erev[M.seg1[k]]; if (e < 0) return -1; out[q++] = e; } for (let k = cut; k < m; k++) out[q++] = r[k]; }
+  if (q === m) { let same = true; for (let k = 0; k < m; k++) if (out[k] !== r[k]) { same = false; break; } if (same) return -1; }
+  return q > 0 ? q : -1;
+}
+
 // mv: 0 guided, 1 random detour, 2 shortcut, 3 rotate start, 4 reverse, 5 sub-loop reverse, 6 two-waypoint guided
 function propose(M, r, m, mv, out, rand, segMove) {
   const S = M.S;
+  if (mv === 7 || mv === 8) return proposeEnd(M, r, m, mv === 8, out, rand);
   if (mv === 4) { for (let i = 0; i < m; i++) { const e = M.Erev[r[m - 1 - i]]; if (e < 0) return -1; out[i] = e; } return m; }
   if (mv === 3) { if (m < 2) return -1; const k = 1 + Math.floor(rand() * (m - 1)); for (let i = 0; i < m; i++) out[i] = r[(i + k) % m]; return m; }
   if (mv === 5) {
@@ -400,7 +464,7 @@ function anneal(M, r0, iters, t0, t1, rand, segMove) {
   let cur = Int32Array.from(r0), m = r0.length, prop = new Int32Array(MAXR);
   let cs = evaluate(M, cur, m), best = Array.from(r0), bs = cs;
   if (!isFinite(cs)) return { route: best, score: cs };
-  const P = M.S.MOVE_PROBABILITIES, ps = P.reduce((a, b) => a + b, 0), ratio = t1 / t0, n1 = Math.max(iters - 1, 1);
+  const P = M.moveP, ps = P.reduce((a, b) => a + b, 0), ratio = t1 / t0, n1 = Math.max(iters - 1, 1);
   const buf = new Int32Array(MAXR); buf.set(cur); cur = buf;
   for (let it = 0; it < iters; it++) {
     const T = t0 * Math.pow(ratio, it / n1);
@@ -428,8 +492,30 @@ function descend(M, r0, score) {
   };
   for (let pass = 0; pass < 200; pass++) {
     let improved = false;
-    for (let k = 1; k < m; k++) { for (let q = 0; q < m; q++) buf[q] = r[(q + k) % m]; if (tryAccept(buf, m)) { improved = true; k = 0; } }
-    { let ok = true; for (let q = 0; q < m; q++) { const e = M.Erev[r[m - 1 - q]]; if (e < 0) { ok = false; break; } buf[q] = e; } if (ok && tryAccept(buf, m)) improved = true; }
+    if (M.moveP[3] > 0) for (let k = 1; k < m; k++) { for (let q = 0; q < m; q++) buf[q] = r[(q + k) % m]; if (tryAccept(buf, m)) { improved = true; k = 0; } }
+    for (const head of [false, true]) {   // every new finish (or start) for free ends of one-way routes
+      if (M.moveP[head ? 8 : 7] <= 0) continue;
+      const cd = M.cd; let changed = true;
+      while (changed) {
+        changed = false; cd[0] = 0; for (let q = 0; q < m; q++) cd[q + 1] = cd[q] + M.Edist[r[q]];
+        const total = cd[m], cuts = [];
+        if (!head) { let j0 = m; while (j0 > 0 && total - cd[j0 - 1] <= S.REROUTE_MAX_SEGMENT_M) j0--; for (let c = j0; c <= m; c++) cuts.push(c); }
+        else { let i1 = 0; while (i1 < m && cd[i1 + 1] <= S.REROUTE_MAX_SEGMENT_M) i1++; for (let c = 0; c <= i1; c++) cuts.push(c); }
+        for (const cut of cuts) {
+          const a = head ? (cut < m ? M.Eu[r[cut]] : M.Ev[r[m - 1]]) : (cut > 0 ? M.Ev[r[cut - 1]] : M.Eu[r[0]]);
+          const keep = head ? total - cd[cut] : cd[cut];
+          if (growEnd(M, r, m, head, cut, a, keep, 0, buf, Math.random, a, false) === -2) break;  // runs Dijkstra once
+          const lo = Math.max(M.minT - keep, 0), hi = M.maxT - keep;
+          for (let w = 0; w < M.N && !changed; w++) {
+            const d = M.dA[w]; if (!(d <= hi && d >= lo) || w === a) continue;
+            const q = growEnd(M, r, m, head, cut, a, keep, 0, buf, Math.random, w, true);
+            if (q > 0 && tryAccept(buf, q)) { improved = true; changed = true; }
+          }
+          if (changed) break;
+        }
+      }
+    }
+    if (M.moveP[4] > 0) { let ok = true; for (let q = 0; q < m; q++) { const e = M.Erev[r[m - 1 - q]]; if (e < 0) { ok = false; break; } buf[q] = e; } if (ok && tryAccept(buf, m)) improved = true; }
     for (let i = 0; i < m; i++) {
       for (let j = i + 2; j <= m; j++) {
         if ((j === m ? M.Eu[r[0]] : M.Eu[r[j]]) !== M.Eu[r[i]]) continue;
@@ -479,19 +565,21 @@ function descend(M, r0, score) {
 function beamSearch(M, start, width, keepN) {
   prepareSearch(M);
   const S = M.S, N = M.N, D = M.D, ts = M.ts, T = M.T, W = M.W, step = S.PROFILE_STEP_M, nts = M.NT;
-  const home = new Float64Array(N); for (let n = 0; n < N; n++) home[n] = D[n * N + start];
+  const endN = M.loop ? start : M.finishNode;   // where the route must end (-1: anywhere)
+  const home = new Float64Array(N); if (endN >= 0) for (let n = 0; n < N; n++) home[n] = D[n * N + endN];
+  const tailAt = (k, z) => M.loop ? M.tail[k] : M.tail[k] - 2 * z * M.tailB[k] + z * z * M.tailC[k];
   const zStart = M.Z[start], repeatCost = S.BEAM_REPEAT_EQUIV_ERROR_M ** 2 / step, bucketM = S.BEAM_BUCKET_M;
   const cache = new Map();
-  const look = (node, d) => { const k = node * 100000 + Math.floor(d / S.LOOKAHEAD_STEP_M); let v = cache.get(k); if (v === undefined) { v = lowerBound(M, start, zStart, node, Math.floor(d / S.LOOKAHEAD_STEP_M) * S.LOOKAHEAD_STEP_M); cache.set(k, v); } return v; };
+  const look = (node, d) => { const k = node * 100000 + Math.floor(d / S.LOOKAHEAD_STEP_M); let v = cache.get(k); if (v === undefined) { v = lowerBound(M, endN, zStart, node, Math.floor(d / S.LOOKAHEAD_STEP_M) * S.LOOKAHEAD_STEP_M); cache.set(k, v); } return v; };
   const edgeErr = (e, dist, elev) => {  // weighted squared error along edge e
     let sse = 0; for (let k = M.Eoff[e]; k < M.Eoff[e + 1]; k++) { const p = dist + M.Elen[k], er = elev + M.Eelev[k] - interp(p, ts, T); sse += interp(p, ts, W) * er * er; } return sse;
   };
   // paths home (no blocking)
-  const none = new Uint8Array(M.NP), dS = new Float64Array(N), pS = new Int32Array(N); dijkstra(M, start, Infinity, dS, pS, none);
+  const none = new Uint8Array(M.NP), dS = new Float64Array(N), pS = new Int32Array(N); if (endN >= 0) dijkstra(M, endN, Infinity, dS, pS, none);
   const homePaths = new Map(), tmp = new Int32Array(MAXR);
   const pathHome = node => {
     let p = homePaths.get(node); if (p) return p;
-    const n = pathTo(M, pS, start, node, tmp, 0); p = [];
+    const n = pathTo(M, pS, endN, node, tmp, 0); p = [];
     if (n > 0) { for (let k = n - 1; k >= 0; k--) { const e = M.Erev[tmp[k]]; if (e < 0) { p = []; break; } p.push(e); } }
     homePaths.set(node, p); return p;
   };
@@ -502,7 +590,7 @@ function beamSearch(M, start, width, keepN) {
   const unusedPathHome = (node, used, budget) => {
     const best = new Map([[node, 0]]), pred = new Map(), h = new Heap(64); h.push(0, node);
     while (h.n) {
-      const u = h.pop(), d = h.lastKey; if (u === start) break;
+      const u = h.pop(), d = h.lastKey; if (u === endN) break;
       if (d > (best.get(u) ?? Infinity) || d > budget) continue;
       for (let k = M.adjStart[u]; k < M.adjStart[u + 1]; k++) {
         const e = M.adj[k]; if (used[M.Ep[e]]) continue;
@@ -510,8 +598,8 @@ function beamSearch(M, start, width, keepN) {
         if (nd < (best.get(v) ?? Infinity)) { best.set(v, nd); pred.set(v, e); h.push(nd, v); }
       }
     }
-    if (!pred.has(start)) return null;
-    const path = []; let v = start; while (v !== node) { const e = pred.get(v); path.push(e); v = M.Eu[e]; }
+    if (!pred.has(endN)) return null;
+    const path = []; let v = endN; while (v !== node) { const e = pred.get(v); path.push(e); v = M.Eu[e]; }
     return path.reverse();
   };
   const tryClose = (st, allowSearch) => {
@@ -527,7 +615,7 @@ function beamSearch(M, start, width, keepN) {
       used[M.Ep[e]] = 1; sse += edgeErr(e, dist, elev); dist += M.Edist[e]; elev += M.Eend[e]; linked = { e, p: linked };
     }
     const k = Math.min(Math.floor(dist / step) + 1, nts);
-    offer(sse + M.tail[k] + rep * repeatCost, linked);
+    offer(sse + tailAt(k, elev) + rep * repeatCost, linked);
   };
   const prune = states => {
     states.sort((a, b) => a.rank - b.rank);
@@ -547,13 +635,15 @@ function beamSearch(M, start, width, keepN) {
     while (pending && pending.length && rounds < 200) {
       rounds++; const layer = prune(pending); pending = []; let searches = 0;
       for (const st of layer) {
-        if (st.node !== start && st.dist + home[st.node] >= M.minT) { const allow = searches < S.BEAM_CLOSE_SEARCHES; searches += allow ? 1 : 0; tryClose(st, allow); }
+        if (endN >= 0 && st.node !== endN && st.dist + home[st.node] >= M.minT) { const allow = searches < S.BEAM_CLOSE_SEARCHES; searches += allow ? 1 : 0; tryClose(st, allow); }
         for (let k = M.adjStart[st.node]; k < M.adjStart[st.node + 1]; k++) {
           const e = M.adj[k], p = M.Ep[e]; if (p === st.last) continue;
           const v = M.Ev[e], nd = st.dist + M.Edist[e]; if (nd + home[v] > M.maxT) continue;
           let nrep = st.rep; if (st.used[p]) { nrep += M.Edist[e]; if (nrep > S.MAX_REPEAT_M + 1e-9) continue; }
           const nsse = st.sse + edgeErr(e, st.dist, st.elev), pen = nrep * repeatCost, linked = { e, p: st.linked };
-          if (v === start && nd >= M.minT) { const kk = Math.min(Math.floor(nd / step) + 1, nts); offer(nsse + M.tail[kk] + pen, linked); continue; }
+          const kk = Math.min(Math.floor(nd / step) + 1, nts);
+          if (endN >= 0 && v === endN && nd >= M.minT) { offer(nsse + tailAt(kk, st.elev + M.Eend[e]) + pen, linked); continue; }
+          if (endN < 0 && nd >= M.minT) offer(nsse + tailAt(kk, st.elev + M.Eend[e]) + pen, linked);   // free finish: may stop here
           let used = st.used, h1 = st.h1, h2 = st.h2; if (!used[p]) { used = used.slice(); used[p] = 1; h1 ^= M.zob1[p]; h2 ^= M.zob2[p]; }
           const child = { rank: nsse + S.LOOKAHEAD_WEIGHT * look(v, nd) + pen, sse: nsse, dist: nd, node: v, elev: st.elev + M.Eend[e], used, rep: nrep, linked, last: p, h1, h2 };
           const nb = Math.floor(nd / bucketM);
@@ -581,7 +671,7 @@ function routeDetail(M, route) {
     segs.push({ type: net.types[ph.t], label: net.labels[ph.l], dist: M.Edist[e], climb: M.Eend[e] });
     d0 += M.Edist[e];
   }
-  return { ...det, coords, segs, start: M.lonlat[M.Eu[route[0]]] };
+  return { ...det, coords, segs, start: M.lonlat[M.Eu[route[0]]], end: M.lonlat[M.Ev[route[route.length - 1]]], loop: M.loop };
 }
 
 // ---------------------------------------------------------------- worker protocol
@@ -595,7 +685,9 @@ function handle(msg, post) {
     const t = Date.now(); MODEL = buildModel(msg.net, msg.target, msg.opts);
     if (msg.search) prepareSearch(MODEL);
     const km = Array.from(MODEL.Edist).reduce((a, b) => a + b, 0) / 2000;
-    post({ id, ok: true, N: MODEL.N, NE: MODEL.NE, km, ms: Date.now() - t, starts: msg.rank ? rankStarts(MODEL) : null });
+    const reach = MODEL.startNode >= 0 && MODEL.finishNode >= 0 && msg.search ? MODEL.D[MODEL.startNode * MODEL.N + MODEL.finishNode] : 0;
+    post({ id, ok: true, N: MODEL.N, NE: MODEL.NE, km, ms: Date.now() - t, starts: msg.rank ? rankStarts(MODEL) : null,
+      loop: MODEL.loop, startSnap: MODEL.startNode >= 0 ? MODEL.startSnap : null, finishSnap: MODEL.finishNode >= 0 ? MODEL.finishSnap : null, startToFinish: reach });
   } else if (cmd === "bench") {  // moves per second on a short anneal from a given route
     const r = fromOrig(MODEL, msg.route), rand = rng(7), t = performance.now(); anneal(MODEL, r, msg.iters, 1.0, 0.5, rand);
     post({ id, ok: true, mps: msg.iters / ((performance.now() - t) / 1000) });

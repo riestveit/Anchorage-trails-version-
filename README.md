@@ -37,6 +37,17 @@ JavaScript port of `trail_search.py` plus the C engine used for the overnight ru
 against the Python: identical race profile and features, the same scores to within 0.0003, and the
 same beam-search results.
 
+## Route options
+
+- **Loop or one way.** A one-way route can finish anywhere, or at a finish you tap on the map. One-way routes can
+  match point-to-point races that finish higher or lower than they start.
+- **Start (and finish) on the map.** Tap *Set on map*, then tap a trail. The point snaps to the nearest trail
+  junction (the log says how far). *Anywhere* lets the finder choose.
+- **Trail reuse allowed**, in miles (default 0.62 mi = the notebook's 1000 m). Each mile reused also adds to the
+  score (Advanced: reuse penalty, default 8.05 per mile = the notebook's 5 per km). With less than about 0.2 mi,
+  climbs reached by a single access trail become unreachable. In Anchorage that's the big Hillside climb, which needs
+  about 0.18 mi of reuse on the Chugach State Park trail.
+
 ## Trail types
 
 `Ski_trails`, `Dog_mushing` and `Winter_singletracks` can be switched on and off on the page. All other

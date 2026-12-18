@@ -23,10 +23,124 @@ $("cores").value = Math.max(1, hw - 1);
     for (;;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); got += value.length; $("netInfo").textContent = `Loading the trail network… ${(got / 1e6).toFixed(1)} MB`; }
     const buf = new Uint8Array(got); let o = 0; for (const c of chunks) { buf.set(c, o); o += c.length; }
     NET = JSON.parse(new TextDecoder().decode(buf));
-    netInfo(); ready();
+    netInfo(); ready(); ptText(); drawPick(); setPick(null);
   } catch (e) { $("netInfo").textContent = "Couldn't load the trail network (" + e.message + ")."; }
 })();
 const blockTypes = () => Object.entries(TYPE_TOGGLES).filter(([id]) => !$(id).checked).map(([, t]) => t);
+// ------------------------------------------------------------ route shape, start / finish, reuse
+let SHAPE = "loop", START = null, FINISH = null, pickMode = null;
+function currentOpts() {
+  const mi = Math.max(0, parseFloat($("reuse").value) || 0), pen = Math.max(0, parseFloat($("pen").value) || 0);
+  return { blockTypes: blockTypes(), route: { mode: SHAPE, start: START, finish: SHAPE === "oneway" ? FINISH : null },
+    settings: { MIN_DISTANCE_RATIO: (+$("minD").value || 95) / 100, MAX_DISTANCE_RATIO: (+$("maxD").value || 106) / 100,
+      MAX_REPEAT_M: mi * 1609.344, REPEAT_PENALTY_PER_KM: pen / 1.609344 } };
+}
+const SETTINGS = "race-trail-finder:settings";
+function saveSettings() {
+  try { localStorage.setItem(SETTINGS, JSON.stringify({ shape: SHAPE, start: START, finish: FINISH, reuse: $("reuse").value, pen: $("pen").value,
+    minD: $("minD").value, maxD: $("maxD").value, hrs: $("hrs").value, mins: $("mins").value, toggles: Object.keys(TYPE_TOGGLES).map(id => $(id).checked) })); } catch (e) {}
+}
+function setShape(s) {
+  SHAPE = s; $("shLoop").setAttribute("aria-pressed", s === "loop"); $("shOne").setAttribute("aria-pressed", s === "oneway");
+  $("finRow").hidden = s !== "oneway";
+  $("shapeHint").textContent = s === "loop" ? "Starts and finishes at the same place." : "Finishes somewhere else. Good for point-to-point races that end higher or lower than they start.";
+  if (s === "loop" && pickMode === "finish") setPick(null);
+  ptText(); drawPick();
+}
+$("shLoop").addEventListener("click", () => setShape("loop")); $("shOne").addEventListener("click", () => setShape("oneway"));
+function nearestLabel(ll) {  // nearest junction among allowed trails, and a trail name there
+  if (!NET || !ll) return null;
+  const bl = new Set(blockTypes().map(t => NET.types.indexOf(t))); let best = null, bd = Infinity;
+  for (const e of NET.edges) { const ph = NET.phys[e[2]]; if (bl.has(ph.t)) continue;
+    const n = NET.nodes[e[0]], d = haversine(ll[0], ll[1], n[0], n[1]); if (d < bd) { bd = d; best = { node: e[0], label: NET.labels[ph.l], d }; } }
+  return best;
+}
+function ptText() {
+  for (const [ll, el, clr, any] of [[START, "startTxt", "clrStart", "Anywhere. The finder picks the best start."], [FINISH, "finTxt", "clrFin", "Anywhere. The route ends wherever matches best."]]) {
+    $(clr).hidden = !ll;
+    if (!ll) { $(el).textContent = any; continue; }
+    const n = nearestLabel(ll), lab = n && n.label ? `near ${n.label}` : "on the map";
+    $(el).textContent = `${lab} (${ll[1].toFixed(5)}, ${ll[0].toFixed(5)})`;
+  }
+}
+function setPick(m) {
+  pickMode = m; $("setStart").classList.toggle("on", m === "start"); $("setFin").classList.toggle("on", m === "finish");
+  $("pick").classList.toggle("picking", !!m);
+  $("pickMsg").innerHTML = m ? `Tap a trail to set the <b>${m}</b>.` : "Tap <b>Set on map</b>, then tap a trail. Drag to pan, scroll or pinch to zoom.";
+}
+$("setStart").addEventListener("click", () => setPick(pickMode === "start" ? null : "start"));
+$("setFin").addEventListener("click", () => setPick(pickMode === "finish" ? null : "finish"));
+$("clrStart").addEventListener("click", () => { START = null; ptText(); drawPick(); saveSettings(); });
+$("clrFin").addEventListener("click", () => { FINISH = null; ptText(); drawPick(); saveSettings(); });
+function reuseHint() {
+  const mi = parseFloat($("reuse").value) || 0, pen = parseFloat($("pen").value) || 0;
+  $("reuseHint").textContent = mi < 0.2 ? `${mi <= 0 ? "No trail is run twice." : `Up to ${mi} mi of trail may be run twice.`} Below about 0.2 mi, climbs reached by a single access trail are cut off. In Anchorage that includes the big Hillside climb, which needs about 0.18 mi of reuse on the Chugach State Park trail.` :
+    `Up to ${mi} mi of trail may be run more than once. Each mile reused also adds ${pen} to the score, so trail is only reused when it improves the match.`;
+}
+$("reuse").addEventListener("input", reuseHint); $("pen").addEventListener("input", reuseHint);
+$("reusePre").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { $("reuse").value = b.dataset.r; reuseHint(); } });
+// restore last settings
+try {
+  const st = JSON.parse(localStorage.getItem(SETTINGS) || "null");
+  if (st) {
+    for (const k of ["reuse", "pen", "minD", "maxD", "hrs", "mins"]) if (st[k] != null) $(k).value = st[k];
+    Object.keys(TYPE_TOGGLES).forEach((id, i) => { if (st.toggles) $(id).checked = !!st.toggles[i]; });
+    START = st.start || null; FINISH = st.finish || null; setTimeout(() => setShape(st.shape === "oneway" ? "oneway" : "loop"));
+  }
+} catch (e) {}
+reuseHint();
+
+// ------------------------------------------------------------ start / finish picker map
+const pick = $("pick"), kctx = pick.getContext("2d"); let PV = null, PNET = null, PNETKEY = "";
+function pickNet() {
+  const key = blockTypes().join(","); if (PNET && key === PNETKEY) return PNET;
+  const bl = new Set(blockTypes().map(t => NET.types.indexOf(t))); PNET = []; PNETKEY = key;
+  for (const ph of NET.phys) { if (bl.has(ph.t)) continue; const c = ph.c, l = []; for (let k = 0; k < c.length; k += 3) if (k === 0 || k === c.length - 3 || k % 12 === 0) l.push([c[k], c[k + 1]]); PNET.push(l); }
+  return PNET;
+}
+function fitPick() {
+  const r = pick.getBoundingClientRect(); let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (const n of NET.nodes) { x0 = Math.min(x0, n[0]); x1 = Math.max(x1, n[0]); y0 = Math.min(y0, n[1]); y1 = Math.max(y1, n[1]); }
+  const c = Math.cos((y0 + y1) / 2 * Math.PI / 180);
+  PV = { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, c, s: Math.min((r.width - 30) / ((x1 - x0) * c), (r.height - 30) / (y1 - y0)) };
+}
+const ppx = (lon, lat, r) => [r.width / 2 + (lon - PV.cx) * PV.c * PV.s, r.height / 2 - (lat - PV.cy) * PV.s];
+function drawPick() {
+  if (!NET || $("setupWrap").hidden) return;
+  const r = sizeCanvas(pick); if (!r.width) return; if (!PV) fitPick();
+  kctx.setTransform(dpr, 0, 0, dpr, 0, 0); kctx.clearRect(0, 0, r.width, r.height);
+  kctx.strokeStyle = css("--mute"); kctx.lineWidth = 1.3; kctx.lineJoin = kctx.lineCap = "round"; kctx.beginPath();
+  for (const l of pickNet()) l.forEach((p, k) => { const [x, y] = ppx(p[0], p[1], r); k ? kctx.lineTo(x, y) : kctx.moveTo(x, y); });
+  kctx.stroke();
+  const mark = (ll, txt, round) => { if (!ll) return; const [x, y] = ppx(ll[0], ll[1], r);
+    kctx.fillStyle = round ? "#1a8548" : css("--ink"); kctx.strokeStyle = css("--bg"); kctx.lineWidth = 3; kctx.beginPath();
+    if (round) kctx.arc(x, y, 12, 0, 7); else kctx.rect(x - 11, y - 11, 22, 22); kctx.fill(); kctx.stroke();
+    kctx.fillStyle = round ? "#fff" : css("--bg"); kctx.font = "600 12px Inter, sans-serif"; kctx.textAlign = "center"; kctx.textBaseline = "middle"; kctx.fillText(txt, x, y + .5); };
+  mark(START, SHAPE === "loop" ? "S/F" : "S", true); if (SHAPE === "oneway") mark(FINISH, "F", false);
+}
+{
+  const ptr = new Map(); let mv = 0, p0 = 0, s0 = 0;
+  pick.addEventListener("pointerdown", e => { if (!PV) return; pick.setPointerCapture(e.pointerId); ptr.set(e.pointerId, [e.clientX, e.clientY]); mv = 0;
+    if (ptr.size === 2) { const [a, b] = [...ptr.values()]; p0 = Math.hypot(a[0] - b[0], a[1] - b[1]); s0 = PV.s; } });
+  pick.addEventListener("pointermove", e => { if (!ptr.has(e.pointerId)) return; const p = ptr.get(e.pointerId), dx = e.clientX - p[0], dy = e.clientY - p[1]; ptr.set(e.pointerId, [e.clientX, e.clientY]);
+    if (ptr.size === 2) { const [a, b] = [...ptr.values()]; PV.s = s0 * Math.hypot(a[0] - b[0], a[1] - b[1]) / p0; mv = 99; drawPick(); return; }
+    mv += Math.abs(dx) + Math.abs(dy); PV.cx -= dx / (PV.s * PV.c); PV.cy += dy / PV.s; drawPick(); });
+  pick.addEventListener("pointerup", e => { ptr.delete(e.pointerId);
+    if (mv < 6 && ptr.size === 0 && pickMode) {
+      const r = pick.getBoundingClientRect(), x = e.clientX - r.left - r.width / 2, y = e.clientY - r.top - r.height / 2;
+      const ll = [PV.cx + x / (PV.s * PV.c), PV.cy - y / PV.s], n = nearestLabel(ll);
+      if (!n) return;
+      const node = NET.nodes[n.node], pt = [node[0], node[1]];
+      if (pickMode === "start") START = pt; else FINISH = pt;
+      setPick(null); ptText(); drawPick(); saveSettings();
+    } });
+  pick.addEventListener("wheel", e => { if (!PV) return; e.preventDefault(); const r = pick.getBoundingClientRect(), f = Math.exp(-e.deltaY * 0.0015), mx = e.clientX - r.left - r.width / 2, my = e.clientY - r.top - r.height / 2;
+    PV.cx += mx / (PV.s * PV.c) * (1 - 1 / f); PV.cy -= my / PV.s * (1 - 1 / f); PV.s *= f; drawPick(); }, { passive: false });
+  $("pzin").addEventListener("click", () => { PV.s *= 1.5; drawPick(); }); $("pzout").addEventListener("click", () => { PV.s /= 1.5; drawPick(); });
+  $("pfit").addEventListener("click", () => { fitPick(); drawPick(); });
+  new ResizeObserver(() => drawPick()).observe(pick);
+  for (const id of Object.keys(TYPE_TOGGLES)) $(id).addEventListener("change", () => { drawPick(); ptText(); });
+}
 function netInfo() {
   if (!NET) return;
   const bl = new Set(blockTypes().map(t => NET.types.indexOf(t)));
@@ -85,14 +199,14 @@ function makePlan(T, W) {
 }
 function showPlan() {
   const T = budgetSec(), W = +$("cores").value || 1, p = makePlan(T, W);
-  $("plan").innerHTML = `<b>${fmtDur(T)}</b> on ${W} core${W > 1 ? "s" : ""}: about ${fmtDur(p.seed)} building candidate loops, ${fmtDur(p.broad)} improving the best ${p.maxSeeds} distinct ones, then ${fmtDur(p.polish)} polishing the leaders.`;
+  $("plan").innerHTML = `<b>${fmtDur(T)}</b> on ${W} core${W > 1 ? "s" : ""}: about ${fmtDur(p.seed)} building candidate routes, ${fmtDur(p.broad)} improving the best ${p.maxSeeds} distinct ones, then ${fmtDur(p.polish)} polishing the leaders.`;
 }
 for (const id of ["hrs", "mins", "cores"]) $(id).addEventListener("input", showPlan);
 $("presets").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; const m = +b.dataset.m; $("hrs").value = Math.floor(m / 60); $("mins").value = m % 60; showPlan(); });
 showPlan();
 function ready() {
   $("start").disabled = !(NET && TARGET);
-  $("goNote").textContent = !NET ? "Loading the trail network…" : !TARGET ? "Choose a race GPX to start." : "Ready. You can stop early and keep the best loop found so far.";
+  $("goNote").textContent = !NET ? "Loading the trail network…" : !TARGET ? "Choose a race GPX to start." : "Ready. You can stop early and keep the best route found so far.";
 }
 
 // ------------------------------------------------------------ worker pool
@@ -135,7 +249,7 @@ function setPhase(t) { $("phase").textContent = t; }
 $("start").addEventListener("click", startRun);
 async function startRun() {
   const W = Math.max(1, Math.min(64, +$("cores").value || 1)), T = budgetSec();
-  const opts = { blockTypes: blockTypes(), settings: { MIN_DISTANCE_RATIO: (+$("minD").value || 95) / 100, MAX_DISTANCE_RATIO: (+$("maxD").value || 106) / 100, MAX_REPEAT_M: Math.max(0, +$("rep").value || 0) } };
+  const opts = currentOpts(); saveSettings();
   const VM = buildModel(NET, TARGET, opts);
   RUN = { t0: Date.now(), T, W, deadline: Date.now() + T * 1000, opts, VM, pool: [], keys: new Set(), best: null, stopped: false, plan: makePlan(T, W), mps: 30000, race: RACE, target: TARGET };
   $("setupWrap").hidden = true; $("runWrap").hidden = false; $("resWrap").hidden = true; $("log").textContent = ""; $("stop").hidden = false; $("bestScore").textContent = "–"; R = null;
@@ -148,8 +262,15 @@ async function startRun() {
     pool.spawn();
     setPhase(`Preparing ${W} search worker${W > 1 ? "s" : ""}…`);
     const inits = await Promise.all(pool.ws.map((_, k) => pool.call(k, { cmd: "init", net: NET, target: TARGET, opts, search: true, rank: k === 0 })));
-    log(`Network ready: ${inits[0].N} junctions, ${Math.round(inits[0].km * 0.621371)} miles of trail.`);
-    await phaseSeed(inits[0].starts);
+    const I = inits[0];
+    log(`Network ready: ${I.N} junctions, ${Math.round(I.km * 0.621371)} miles of trail. ${I.loop ? "Loop" : "One way"}.`);
+    if (I.startSnap != null) log(`Start fixed at the junction ${Math.round(I.startSnap)} m from the chosen point.`);
+    if (I.finishSnap != null) log(`Finish fixed at the junction ${Math.round(I.finishSnap)} m from the chosen point.`);
+    if (I.finishSnap != null) {
+      if (!isFinite(I.startToFinish)) throw new Error("The start and finish aren't connected by the allowed trails. Allow more trail types or move a point.");
+      if (I.startToFinish > TARGET.total * opts.settings.MAX_DISTANCE_RATIO) throw new Error(`The start and finish are ${(I.startToFinish * MI).toFixed(1)} mi apart by trail, longer than the race allows. Move them closer.`);
+    }
+    await phaseSeed(I.starts);
     await phaseBroad();
     await phasePolish();
   } catch (e) { if (!RUN.stopped) { log("Error: " + e.message); console.error(e); } }
@@ -157,21 +278,23 @@ async function startRun() {
 }
 async function phaseSeed(starts) {
   const P = RUN.plan, end = Math.min(RUN.t0 + P.seed * 1000, RUN.deadline); let i = 0, done = 0;
-  setPhase(`Building candidate loops from the most promising start junctions (beam width ${P.width})…`);
+  // with a fixed start there is one start junction: search it with wider and wider beams instead
+  const jobs = starts.length === 1 ? [1, 2, 4, 8, 16].map(f => ({ start: starts[0], width: Math.min(P.width * f, 6000), keep: 80 })) : starts.map(s => ({ start: s, width: P.width, keep: 30 }));
+  setPhase(starts.length === 1 ? "Building candidate routes from your start with wider and wider searches…" : `Building candidate routes from the most promising start junctions (beam width ${P.width})…`);
   await Promise.all(RUN.workers.ws.map(async (_, k) => {
-    while (!RUN.stopped && Date.now() < end && i < starts.length) {
-      const s = starts[i++], r = await RUN.workers.call(k, { cmd: "beam", start: s, width: P.width, keep: 30 });
+    while (!RUN.stopped && Date.now() < end && i < jobs.length) {
+      const j = jobs[i++], r = await RUN.workers.call(k, { cmd: "beam", start: j.start, width: j.width, keep: j.keep });
       for (const L of r.loops) addLoop(L.score, L.route); done++;
-      setPhase(`Building candidate loops: ${done} start junctions searched, ${RUN.pool.length} loops so far.`);
+      setPhase(`Building candidate routes: ${done} searches done, ${RUN.pool.length} routes so far.`);
     }
   }));
-  log(`Candidate loops: ${done} starts searched, ${RUN.pool.length} loops, best ${RUN.best ? RUN.best.score.toFixed(2) : "none"}.`);
-  if (!RUN.pool.length) throw new Error("No loop of the right length was found. Try allowing more trail types or a wider distance range.");
+  log(`Candidate routes: ${done} searches, ${RUN.pool.length} routes, best ${RUN.best ? RUN.best.score.toFixed(2) : "none"}.`);
+  if (!RUN.pool.length) throw new Error("No route of the right length was found. Try allowing more trail types, more trail reuse, or a wider distance range.");
 }
 async function phaseBroad() {
   const P = RUN.plan, left = (RUN.deadline - Date.now()) / 1000, budget = Math.min(P.broad, left * 0.35), end = Date.now() + budget * 1000;
   const seeds = diverse(RUN.pool, P.maxSeeds); let i = 0, done = 0;
-  setPhase(`Improving the ${seeds.length} most distinct loops (annealing + exhaustive local search)…`);
+  setPhase(`Improving the ${seeds.length} most distinct routes (annealing + exhaustive local search)…`);
   await Promise.all(RUN.workers.ws.map(async (_, k) => {
     while (!RUN.stopped && i < seeds.length) {
       const est = P.restarts * P.iters / RUN.mps + 3;
@@ -180,10 +303,10 @@ async function phaseBroad() {
       const r = await RUN.workers.call(k, { cmd: "anneal", route: s.route, iters: P.iters, restarts: P.restarts, t0: 4.0, t1: 0.05, seed: 1000 + i });
       if (r.annealSec > 0.5) RUN.mps = 0.7 * RUN.mps + 0.3 * (P.restarts * P.iters / r.annealSec);
       addLoop(r.score, r.route); done++;
-      setPhase(`Improving distinct loops: ${done} of ${seeds.length} done.`);
+      setPhase(`Improving distinct routes: ${done} of ${seeds.length} done.`);
     }
   }));
-  log(`Broad search: ${done} loops improved, best ${RUN.best.score.toFixed(2)}. Speed ≈ ${Math.round(RUN.mps / 1000)}k moves/s per core.`);
+  log(`Broad search: ${done} routes improved, best ${RUN.best.score.toFixed(2)}. Speed ≈ ${Math.round(RUN.mps / 1000)}k moves/s per core.`);
 }
 async function phasePolish() {
   let round = 0;
@@ -209,9 +332,9 @@ $("stop").addEventListener("click", () => { if (!RUN || RUN.stopped) return; RUN
 function finish() {
   clearInterval(RUN.timer); RUN.workers?.kill(); try { RUN.lock?.release(); } catch (e) {}
   document.title = "Race profile trail finder";
-  if (!RUN.best) { $("runTitle").textContent = "No loop found"; setPhase("Nothing of the right length was found. Try allowing more trail types or a wider distance range."); $("setupWrap").hidden = false; return; }
+  if (!RUN.best) { $("runTitle").textContent = "No route found"; $("stop").hidden = true; setPhase("Nothing that fits was found. Try allowing more trail types, more trail reuse, a wider distance range, or different start/finish points."); $("setupWrap").hidden = false; drawPick(); return; }
   $("runTitle").textContent = `Done: best score ${RUN.best.score.toFixed(2)}`; $("stop").hidden = true;
-  setPhase(RUN.stopped ? "Stopped early. Here is the best loop found." : "Finished. Here is the best loop found.");
+  setPhase(RUN.stopped ? "Stopped early. Here is the best route found." : "Finished. Here is the best route found.");
   save(); showResult(RUN.VM, RUN.best.route, RUN.target, RUN.race, true);
 }
 function tickUi() {
@@ -237,10 +360,10 @@ $("lastBtn").addEventListener("click", () => {
   $("setupWrap").hidden = true; $("runWrap").hidden = true;
   showResult(VM, s.best.route, s.target, s.race, true);
 });
-$("again").addEventListener("click", () => { stopPlay(); $("resWrap").hidden = true; $("runWrap").hidden = true; $("setupWrap").hidden = false; if (loadSaved()) $("lastBtn").hidden = false; scrollTo(0, 0); });
+$("again").addEventListener("click", () => { stopPlay(); $("resWrap").hidden = true; $("runWrap").hidden = true; $("setupWrap").hidden = false; if (loadSaved()) $("lastBtn").hidden = false; scrollTo(0, 0); drawPick(); });
 
 // ------------------------------------------------------------ results explorer
-let R = null, RP = null, FEAT = [], NETL = [], SEGS = [], mode = "grade", mi = 0, view = null, playing = false, lastT = 0, follow = false, GPX = "", cosL = 1, dpr = 1;
+let LOOP = true, R = null, RP = null, FEAT = [], NETL = [], SEGS = [], mode = "grade", mi = 0, view = null, playing = false, lastT = 0, follow = false, GPX = "", cosL = 1, dpr = 1;
 const map = $("map"), mctx = map.getContext("2d"), prof = $("prof"), pctx = prof.getContext("2d");
 const probe = document.createElement("i"); probe.style.display = "none"; document.body.append(probe);
 const css = n => { probe.style.color = `var(${n})`; return getComputedStyle(probe).color; };
@@ -254,7 +377,7 @@ function showResult(VM, origRoute, target, race, final) {
   for (const c of det.coords) if (c[3] - last >= 15 || c === det.coords[det.coords.length - 1]) { pts.push(c); last = c[3]; }
   R = pts.map(c => { const d = c[3], g = (elevAt(d + 50) - elevAt(d - 50)) / Math.max(Math.min(d + 50, pos[pos.length - 1]) - Math.max(d - 50, 0), 1) * 100;
     return [c[0], c[1], d * MI, elevAt(d) * FT, g, c[4]]; });
-  SEGS = det.segs;
+  SEGS = det.segs; LOOP = det.loop;
   const sc = VM.stretch ? det.total / VM.Dt : 1;
   RP = target.ts.map((s, i) => [s * sc * MI, target.T[i] * FT]);
   FEAT = target.features.map((f, i) => ({ mi: f.distance * MI, kind: f.kind, off: det.ferr[i] * FT }));
@@ -267,16 +390,16 @@ function showResult(VM, origRoute, target, race, final) {
   GPX = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Race profile trail finder" xmlns="http://www.topografix.com/GPX/1/1">\n<trk><name>${name}</name><trkseg>\n` +
     det.coords.map(c => `<trkpt lat="${c[1].toFixed(7)}" lon="${c[0].toFixed(7)}"><ele>${c[2].toFixed(1)}</ele></trkpt>`).join("\n") + "\n</trkseg></trk></gpx>\n";
   // figures
-  $("figs").innerHTML = [
+  $("figs").innerHTML = (LOOP ? [] : [[`${(haversine(det.start[0], det.start[1], det.end[0], det.end[1]) * MI).toFixed(1)} mi`, "start to finish, straight line"]]).concat([
     [`${(det.total * MI).toFixed(2)} mi`, `race is ${(target.total * MI).toFixed(2)} mi`],
     [fmtFt(det.gain * FT), `total climb, race ${fmtFt(target.gain * FT)}`],
     [fmtFt(det.mgain * FT), `main climb, race ${fmtFt(target.main_climb.gain * FT)}`],
     [det.score.toFixed(2), "score, lower is better"],
-    [`${(det.rep * MI).toFixed(2)} mi`, "repeated trail"],
-  ].map(([b, s]) => `<div><b>${b}</b><span>${s}</span></div>`).join("");
+    [`${(det.rep * MI).toFixed(2)} mi`, "trail reused"],
+  ]).map(([b, s]) => `<div><b>${b}</b><span>${s}</span></div>`).join("");
   $("rRaceName").textContent = race.length > 18 ? "Race" : race;
   const worst = FEAT.reduce((a, f) => (!a || f.off > a.off ? f : a), null);
-  $("profHead").textContent = worst && worst.off > 60 ? `Elevation profile: the ${worst.kind} at mile ${worst.mi.toFixed(1)} is ${Math.round(worst.off)} ft off` : "Elevation profile: the loop tracks the race closely";
+  $("profHead").textContent = worst && worst.off > 60 ? `Elevation profile: the ${worst.kind} at mile ${worst.mi.toFixed(1)} is ${Math.round(worst.off)} ft off` : "Elevation profile: the route tracks the race closely";
   $("chips").innerHTML = [["Start", 0], ...FEAT.map(f => [`${f.kind === "peak" ? "Peak" : "Valley"} mi ${f.mi.toFixed(1)} · ${f.off <= 30 ? "on target" : Math.round(f.off) + " ft off"}`, f.mi])]
     .map(([t, m]) => `<button data-mi="${m}">${esc(t)}</button>`).join("");
   // turn by turn (merge consecutive pieces of the same trail)
@@ -331,8 +454,13 @@ function drawMap() {
   mctx.font = "600 11px Inter, sans-serif"; mctx.textAlign = "center"; mctx.textBaseline = "middle";
   for (let m = 5; m < R[R.length - 1][2]; m += 5) { const i = idxAt(m), [x, y] = px(R[i][0], R[i][1], r);
     mctx.fillStyle = css("--ink"); mctx.beginPath(); mctx.arc(x, y, 10, 0, 7); mctx.fill(); mctx.fillStyle = css("--bg"); mctx.fillText(m, x, y + .5); }
-  const [sx, sy] = px(R[0][0], R[0][1], r); mctx.fillStyle = css("--ink"); mctx.fillRect(sx - 8, sy - 8, 16, 16);
-  mctx.fillStyle = css("--bg"); mctx.font = "600 9px Inter, sans-serif"; mctx.fillText("S/F", sx, sy + .5);
+  const [sx, sy] = px(R[0][0], R[0][1], r);
+  if (LOOP) { mctx.fillStyle = css("--ink"); mctx.fillRect(sx - 9, sy - 9, 18, 18); mctx.fillStyle = css("--bg"); mctx.font = "600 9px Inter, sans-serif"; mctx.fillText("S/F", sx, sy + .5); }
+  else {
+    const e = R[R.length - 1], [fx, fy] = px(e[0], e[1], r);
+    mctx.fillStyle = css("--ink"); mctx.fillRect(fx - 9, fy - 9, 18, 18); mctx.fillStyle = css("--bg"); mctx.font = "600 11px Inter, sans-serif"; mctx.fillText("F", fx, fy + .5);
+    mctx.fillStyle = "#1a8548"; mctx.beginPath(); mctx.arc(sx, sy, 10, 0, 7); mctx.fill(); mctx.fillStyle = "#fff"; mctx.fillText("S", sx, sy + .5);
+  }
   const [, i, j, t] = loopAt(mi), [cx, cy] = px(lerp(R[i][0], R[j][0], t), lerp(R[i][1], R[j][1], t), r);
   mctx.fillStyle = css("--accent"); mctx.strokeStyle = "#fff"; mctx.lineWidth = 3; mctx.beginPath(); mctx.arc(cx, cy, 9, 0, 7); mctx.fill(); mctx.stroke();
   return [cx, cy, r];

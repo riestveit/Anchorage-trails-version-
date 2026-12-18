@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Race profile trail finder</title>
+<meta name="claude:search" content="A trail-loop finder that takes a race GPX file and searches the Anchorage trail network for a loop with the same climbs and descents. You upload a GPX, choose how long the search may run and which trail types to allow, then watch the best loop improve and explore it on a map with an elevation profile and slider. Like a route planner that matches a race's elevation profile.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1a21);--panel:light-dark(#eef3f5,#16252e);--ink:light-dark(#14212b,#e7eef2);--mute:light-dark(#5b6b76,#93a6b2);--line:light-dark(#d6dfe4,#2a3b46);--net:light-dark(#c5ced3,#33454f);--race:#d9531e;--anc:light-dark(#1f6fb2,#5fb0f0);--accent:#d9531e}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600}
+button,select,input{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--anc);outline-offset:2px}
+.wrap{max-width:1240px;margin:0 auto;padding:0 16px}
+.btn{min-height:44px;padding:0 18px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;font-weight:500}
+.btn.main{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+header{padding:22px 0 6px}
+h1{font-size:clamp(28px,4.4vw,44px);line-height:1.05;margin:0 0 6px}
+header p{margin:0;color:var(--mute);max-width:72ch}
+</style>
+<header class="wrap">
+  <h1 id="title">Run any race on Anchorage trails</h1>
+  <p id="lede">Upload a race GPX. The finder searches the Anchorage trail network for a loop of the same length whose climbs and descents line up with the race, using every core of this computer for as long as you allow.</p>
+</header>
+
+<style>
+#setup{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;padding:16px 0}
+@media(max-width:900px){#setup{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--panel);border-radius:10px;padding:16px}
+.card h2{font-size:20px;margin:0 0 4px;line-height:1.2}
+.card p.hint{margin:0 0 12px;color:var(--mute);font-size:14px}
+.drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:120px;border:2px dashed var(--line);border-radius:10px;text-align:center;padding:12px;cursor:pointer;background:var(--bg)}
+.drop.over{border-color:var(--accent)}
+.drop input{position:absolute;opacity:0;width:1px;height:1px}
+#race{margin-top:10px;font-size:14px;overflow-wrap:anywhere}
+#dropText{overflow-wrap:anywhere;max-width:100%}
+#race b{font-family:"Space Grotesk",sans-serif;font-size:18px}
+#raceProf{width:100%;height:70px;display:block;margin-top:8px}
+.time{display:flex;gap:8px;align-items:end}
+.time label{display:flex;flex-direction:column;font-size:13px;color:var(--mute)}
+.time input{width:84px;min-height:44px;font-size:16px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.presets{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.presets button{min-height:36px;padding:0 12px;border:1px solid var(--line);border-radius:18px;background:var(--bg);cursor:pointer;font-size:14px}
+#plan{font-size:14px;color:var(--mute);margin:0}
+#plan b{color:var(--ink);font-weight:600}
+.tog{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:48px;border-bottom:1px solid var(--line)}
+.tog:last-of-type{border-bottom:0}
+.tog span small{display:block;color:var(--mute);font-size:13px}
+.tog input{width:22px;height:22px;accent-color:var(--accent)}
+#netInfo{font-size:14px;color:var(--mute);margin:8px 0 0}
+details{margin-top:12px;font-size:14px}
+summary{cursor:pointer;min-height:32px}
+.adv{display:grid;grid-template-columns:1fr auto;gap:8px 12px;align-items:center;margin-top:8px}
+.adv input{width:96px;min-height:40px;font-size:16px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.go{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:0 0 12px}
+#goNote{color:var(--mute);font-size:14px}
+</style>
+<section class="wrap" id="setupWrap">
+  <div id="setup">
+    <div class="card">
+      <h2>1. Race</h2>
+      <p class="hint">A GPX with elevation, like a Strava or Garmin export.</p>
+      <label class="drop" id="drop">
+        <input type="file" id="gpx" accept=".gpx,application/gpx+xml">
+        <span id="dropText"><b>Choose a GPX file</b><br>or drop it here</span>
+      </label>
+      <div id="race"></div>
+      <canvas id="raceProf" hidden aria-label="Race elevation profile"></canvas>
+    </div>
+    <div class="card">
+      <h2>2. Time to search</h2>
+      <p class="hint">Longer searches find closer matches. Most of the gain comes in the first hour.</p>
+      <div class="time">
+        <label>Hours<input type="number" id="hrs" min="0" max="48" step="1" value="1"></label>
+        <label>Minutes<input type="number" id="mins" min="0" max="59" step="5" value="0"></label>
+      </div>
+      <div class="presets" id="presets">
+        <button data-m="10">10 min</button><button data-m="60">1 hour</button><button data-m="180">3 hours</button><button data-m="600">10 hours</button>
+      </div>
+      <p id="plan"></p>
+    </div>
+    <div class="card">
+      <h2>3. Trails</h2>
+      <p class="hint">Turn off trail types you can't run in your season.</p>
+      <label class="tog"><span>Ski trails<small>Groomed Nordic trails</small></span><input type="checkbox" id="tSki" checked></label>
+      <label class="tog"><span>Dog mushing trails<small>Often boggy in summer</small></span><input type="checkbox" id="tDog"></label>
+      <label class="tog"><span>Winter singletracks<small>Snow-only singletrack</small></span><input type="checkbox" id="tWin"></label>
+      <p id="netInfo">Loading the trail network…</p>
+      <details>
+        <summary>Advanced</summary>
+        <div class="adv">
+          <label for="minD">Shortest loop, % of race</label><input type="number" id="minD" value="95" min="50" max="100" step="1">
+          <label for="maxD">Longest loop, % of race</label><input type="number" id="maxD" value="106" min="100" max="150" step="1">
+          <label for="rep">Repeated trail allowed (m)</label><input type="number" id="rep" value="1000" min="0" max="10000" step="100">
+          <label for="cores">CPU cores to use</label><input type="number" id="cores" min="1" max="64" step="1">
+        </div>
+      </details>
+    </div>
+  </div>
+  <div class="go">
+    <button class="btn main" id="start" disabled>Find my loop</button>
+    <span id="goNote">Choose a race GPX to start.</span>
+    <button class="btn" id="lastBtn" hidden>Show last result</button>
+  </div>
+</section>
+
+<style>
+#runWrap{padding-top:8px;padding-bottom:16px}
+.bar{height:10px;background:var(--panel);border-radius:5px;overflow:hidden;margin:10px 0 6px}
+.bar div{height:100%;width:0;background:var(--accent);transition:width .5s}
+.runrow{display:flex;flex-wrap:wrap;gap:8px 28px;align-items:end}
+.runrow div{display:flex;flex-direction:column}
+.runrow b{font-family:"Space Grotesk",sans-serif;font-size:26px;line-height:1.1;font-weight:600}
+.runrow span{font-size:13px;color:var(--mute)}
+#phase{margin:6px 0 0;color:var(--mute);font-size:15px}
+#log{font-size:13px;color:var(--mute);max-height:96px;overflow:auto;margin:8px 0 0;padding:0;list-style:none}
+</style>
+<section class="wrap" id="runWrap" hidden>
+  <h2 style="font-size:24px;margin:8px 0 0" id="runTitle">Searching…</h2>
+  <div class="bar"><div id="barFill"></div></div>
+  <div class="runrow">
+    <div><b id="bestScore">–</b><span>best score so far, lower is better</span></div>
+    <div><b id="elapsed">0:00</b><span>elapsed</span></div>
+    <div><b id="remain">–</b><span>left</span></div>
+    <div><b id="nLoops">0</b><span>loops kept</span></div>
+    <button class="btn" id="stop">Stop and show best</button>
+  </div>
+  <p id="phase"></p>
+  <ul id="log"></ul>
+</section>
+
+<style>
+#figs{display:flex;flex-wrap:wrap;gap:8px 28px;margin:6px 0 12px}
+#figs div{display:flex;flex-direction:column}
+#figs b{font-family:"Space Grotesk",sans-serif;font-size:26px;font-weight:600;line-height:1.1}
+#figs span{font-size:13px;color:var(--mute)}
+.explore{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:16px}
+@media(max-width:820px){.explore{grid-template-columns:minmax(0,1fr)}}
+.mapwrap{position:relative;height:min(58vh,560px);min-height:340px;background:var(--panel);border-radius:10px;overflow:hidden;touch-action:none}
+#map{width:100%;height:100%;display:block;cursor:grab}
+#map.drag{cursor:grabbing}
+.mapctl{position:absolute;right:10px;top:10px;display:flex;flex-direction:column;gap:6px}
+.mapctl button{width:44px;height:44px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:20px;cursor:pointer}
+.legend{position:absolute;left:10px;bottom:10px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:13px}
+.legend .lb{height:8px;width:180px;border-radius:4px;margin:4px 0}
+.legend .ends{display:flex;justify-content:space-between;color:var(--mute)}
+aside{display:flex;flex-direction:column;gap:12px}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{flex:1;min-height:44px;border:0;background:var(--bg);cursor:pointer;font-size:14px}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.read{background:var(--panel);border-radius:10px;padding:14px}
+.read .mile{font-family:"Space Grotesk",sans-serif;font-size:40px;font-weight:600;line-height:1}
+.read .mile small{font-size:16px;color:var(--mute);font-weight:500}
+.read dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:12px 0 0;font-size:15px}
+.read dt{color:var(--mute)}.read dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+.read .trail{margin-top:10px;font-size:14px;color:var(--mute)}
+.read .trail b{color:var(--ink);font-weight:600}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.dl{display:flex;flex-direction:column;gap:8px}
+#prof{width:100%;height:240px;display:block;touch-action:none;cursor:crosshair}
+.ctl{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:6px}
+#speed{min-height:44px;border:1px solid var(--line);border-radius:8px;background:var(--bg);padding:0 10px;font-size:16px}
+#slider{flex:1;min-width:200px;height:44px;accent-color:var(--accent)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}
+.chips button{min-height:40px;border:1px solid var(--line);border-radius:20px;background:var(--bg);padding:0 14px;font-size:14px;cursor:pointer}
+#profHead{font-size:22px;margin:16px 0 4px;line-height:1.2}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;margin-top:8px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--mute);font-weight:500}
+td.n{text-align:right;font-variant-numeric:tabular-nums}
+#msg{font-size:14px;color:var(--mute)}
+</style>
+<section class="wrap" id="resWrap" hidden>
+  <div id="figs"></div>
+  <div class="explore">
+    <div class="mapwrap">
+      <canvas id="map" aria-label="Trail map with the loop"></canvas>
+      <div class="mapctl">
+        <button id="zin" aria-label="Zoom in">+</button>
+        <button id="zout" aria-label="Zoom out">−</button>
+        <button id="fit" aria-label="Fit loop" style="font-size:13px">Fit</button>
+      </div>
+      <div class="legend" id="legend"></div>
+    </div>
+    <aside>
+      <div class="seg" role="group" aria-label="Color the loop by">
+        <button id="mGrade" aria-pressed="true">Grade</button>
+        <button id="mMatch" aria-pressed="false">Match to race</button>
+      </div>
+      <div class="read" aria-live="polite">
+        <div class="mile" id="rMile">0.00 <small>mi</small></div>
+        <dl>
+          <dt><span class="sw" style="background:var(--anc)"></span>Loop</dt><dd id="rAnc">–</dd>
+          <dt><span class="sw" style="background:var(--race)"></span><span id="rRaceName">Race</span></dt><dd id="rRace">–</dd>
+          <dt>Difference</dt><dd id="rDiff">–</dd>
+          <dt>Grade</dt><dd id="rGrade">–</dd>
+        </dl>
+        <div class="trail" id="rTrail"></div>
+      </div>
+      <div class="dl" id="dlBox">
+        <button class="btn main" id="dlGpx">Download GPX</button>
+        <button class="btn" id="cpGpx">Copy GPX text</button>
+        <button class="btn" id="again">Start a new search</button>
+        <span id="msg"></span>
+      </div>
+    </aside>
+  </div>
+  <h2 id="profHead">Elevation profile</h2>
+  <canvas id="prof" aria-label="Elevation profile, loop versus race"></canvas>
+  <div class="ctl">
+    <button class="btn main" id="play" style="min-width:96px">Play</button>
+    <select id="speed" aria-label="Playback speed"><option value="0.25">Slow</option><option value="0.75" selected>Normal</option><option value="2">Fast</option></select>
+    <input type="range" id="slider" min="0" max="26" step="0.01" value="0" aria-label="Position along the loop in miles">
+  </div>
+  <div class="chips" id="chips"></div>
+  <details id="turnBox" style="margin-top:22px"><summary style="font-family:'Space Grotesk',sans-serif;font-size:22px;font-weight:600" id="turnSum">Turn by turn</summary>
+  <div class="scroll"><table id="turns"><thead><tr><th>Mile</th><th>Trail</th><th>Type</th><th class="n">Distance</th><th class="n">Climb</th></tr></thead><tbody></tbody></table></div></details>
+</section>
+
+<style>
+footer{padding:24px 16px 36px;color:var(--mute);font-size:14px}
+</style>
+<footer class="wrap">Everything runs in your browser; nothing is uploaded. Keep this tab open and the computer awake and plugged in during long searches. The best loop is saved in this browser as the search goes, so a closed tab doesn't lose it. The score is the Anchorage optimizer's: weighted elevation error plus grade, peaks and valleys, main climb, total climb and descent, distance and repeated-trail terms.</footer>
+
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
